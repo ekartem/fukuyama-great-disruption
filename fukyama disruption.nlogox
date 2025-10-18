@@ -1,0 +1,1369 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.0" snapToGrid="true">
+  <code><![CDATA[;; ============================================================================
+;; DISRUPTION NETLOGO MODEL
+;; Based on Francis Fukuyama's "The Great Disruption" (1999)
+;; ============================================================================
+;;
+;; FIXES:
+;; 1. Trust/cooperation no longer artificially inflated
+;; 2. Phase transitions based on emergent cooperation clusters (theory-grounded)
+;; 3. Gradual, realistic recovery through local trust formation
+;; 4. Added cooperative cluster detection
+;; ============================================================================
+
+globals [
+  cooperation-payoff
+  sucker-payoff
+  temptation-payoff
+  defection-payoff
+  current-phase
+  cooperation-rate
+  avg-wellbeing
+  avg-trust
+  
+  ;; Track emergence indicators
+  cooperative-clusters        ;; Number of stable cooperation clusters
+  avg-cluster-size           ;; Average size of cooperative groups
+  norm-strength              ;; Strength of emergent cooperative norms
+  ticks-in-phase             ;; How long in current phase
+]
+
+turtles-own [
+  strategy 
+  score 
+  wellbeing 
+  trust-level
+  times-cooperated 
+  times-defected 
+  cooperative-neighbors
+  recovery-rate 
+  max-trust-level 
+  max-wellbeing-level 
+  times-disrupted
+  cooperation-bias      ; -0.5 to 0.5: pull toward cooperate (positive) or defect (negative)
+  trust-disposition     ; 0.3 to 1.0: how easily trusts (affects trust growth/decay)
+
+  
+  ;; NEW: For cluster tracking
+  in-cooperative-cluster?     ;; Is agent part of stable coop group?
+  cluster-id                  ;; Which cluster belongs to
+  local-norm-strength         ;; Local strength of cooperation norms
+]
+
+;; ============================================================================
+;; SETUP
+;; ============================================================================
+
+to setup
+  clear-all
+  set temptation-payoff 5
+  set cooperation-payoff 3
+  set defection-payoff 1
+  set sucker-payoff 0
+  
+  set current-phase "stable"
+  set ticks-in-phase 0
+  set cooperative-clusters 0
+  set norm-strength 50
+  
+ask patches [
+  sprout 1 [
+    ;; OPTION 1: Traits influenced by initial-cooperation-rate
+    ;; Higher cooperation-rate → more cooperation-biased population
+    let society-bias (initial-cooperation-rate - 50) / 100  ; -0.5 to +0.5
+    set cooperation-bias society-bias + random-float 0.6 - 0.3     ; centered on society norm
+    set trust-disposition 0.4 + (initial-cooperation-rate / 200) + random-float 0.4
+    
+    ;; Starting conditions reflect societal cooperation level
+    let base-wellbeing 30 + (initial-cooperation-rate / 2)
+    let base-trust 30 + (initial-cooperation-rate / 2)
+    set wellbeing max list 0 min list 100 random-normal base-wellbeing 15
+    set trust-level max list 0 min list 100 random-normal base-trust 15
+    
+    ;; Strategy still varies around the rate
+    let coop-chance initial-cooperation-rate + (cooperation-bias * 20)
+    ifelse random-float 100 < coop-chance 
+      [set strategy "cooperate"]
+      [set strategy "defect"]
+    
+    set score 0
+    set times-cooperated 0
+    set times-defected 0
+    
+    ;; MORE DIVERSE recovery rates
+    set recovery-rate 0.2 + random-float 1.3            ; 0.2 to 1.5 (wider range)
+    
+    ;; DIVERSE capacity limits
+    set max-trust-level 60 + random-float 40            ; 60 to 100
+    set max-wellbeing-level 60 + random-float 40        ; 60 to 100
+    
+    set times-disrupted 0
+    set in-cooperative-cluster? false
+    set cluster-id -1
+    set local-norm-strength 50
+      set shape "person"
+  ]
+]
+  
+  ask turtles [update-appearance]
+  
+  calculate-metrics
+  detect-cooperative-clusters
+
+  reset-ticks
+end
+
+;; ============================================================================
+;; MAIN LOOP
+;; ============================================================================
+
+to go
+  set ticks-in-phase ticks-in-phase + 1
+  
+  ;; Theory-based phase transitions
+  check-phase-transition-theory-based
+  
+  if current-phase = "disruption" and ticks-in-phase < 50 [apply-disruption-pressure]
+  
+  ;; Update local norms BEFORE strategy decisions
+  ask turtles [update-local-norms]
+  
+  ask turtles [    
+    update-strategy
+    play-game
+    update-wellbeing
+    update-trust
+  ]
+  
+  calculate-metrics
+  detect-cooperative-clusters
+  
+  ask turtles [ update-appearance ]
+  
+  tick
+end
+
+;; ============================================================================
+;; PHASE TRANSITIONS (THEORY-GROUNDED)
+;; ============================================================================
+to check-phase-transition-theory-based
+  
+  ;; DISRUPTION → RECONSTRUCTION
+  ;; Trigger: Multiple stable cooperative clusters form (voluntary associations)
+  if current-phase = "disruption" [
+    if cooperative-clusters >= 3 and 
+       avg-cluster-size >= 5 and
+       ticks-in-phase > 30 [
+      
+      let stable-cooperators count turtles with [
+        in-cooperative-cluster? and 
+        strategy = "cooperate" and
+        times-cooperated > times-defected * 2
+      ]
+      
+      if stable-cooperators > (count turtles * 0.15) [
+        set current-phase "reconstruction"
+        set ticks-in-phase 0
+      ]
+    ]
+  ]
+  
+  ;; RECONSTRUCTION → STABLE
+  if current-phase = "reconstruction" [
+    if cooperation-rate > 65 and 
+       norm-strength > 65 and
+       ticks-in-phase > 90 [
+      set current-phase "stable"
+      set ticks-in-phase 0
+    ]
+    
+    ;; Safety valve: Accept lower equilibrium after long reconstruction
+    if ticks-in-phase > 500 [
+      if cooperation-rate > 50 and norm-strength > 50 [
+        set current-phase "stable"
+        set ticks-in-phase 0
+      ]
+    ]
+  ]
+end
+
+;; ============================================================================
+;; COOPERATIVE CLUSTER DETECTION
+;; ============================================================================
+to detect-cooperative-clusters
+  ;; Reset cluster membership
+  ask turtles [
+    set cluster-id -1 
+    set in-cooperative-cluster? false  ;; Clear old markings
+  ]
+  
+  let current-cluster-id 0
+  let cluster-sizes []
+  
+  ask turtles with [strategy = "cooperate" and cluster-id = -1] [
+    ;; Start new cluster
+    set cluster-id current-cluster-id
+    
+    let cluster-members (turtle-set self)
+    let frontier (turtle-set self)
+    
+    ;; Flood-fill to find all connected cooperators
+    while [any? frontier] [
+      let new-frontier turtle-set nobody
+      ask frontier [
+        let coop-neighbors (turtles-on neighbors) with [
+          strategy = "cooperate" and cluster-id = -1
+        ]
+        ask coop-neighbors [
+          set cluster-id current-cluster-id
+          set cluster-members (turtle-set cluster-members self)
+          set new-frontier (turtle-set new-frontier self)
+        ]
+      ]
+      set frontier new-frontier
+    ]
+    
+    let cluster-size count cluster-members
+    
+    ;; NEW: Only mark as "in cluster" if cluster is meaningful size
+    if cluster-size >= 3 [
+      ask cluster-members [set in-cooperative-cluster? true]
+      set cluster-sizes lput cluster-size cluster-sizes
+    ]
+    ;; If cluster too small, agents remain with in-cooperative-cluster? = false
+    
+    set current-cluster-id current-cluster-id + 1
+  ]
+  
+  set cooperative-clusters length cluster-sizes
+  ifelse empty? cluster-sizes
+    [set avg-cluster-size 0]
+    [set avg-cluster-size mean cluster-sizes]
+  
+  ;; Calculate social organization correctly
+  set norm-strength mean [local-norm-strength] of turtles
+end
+
+;; ============================================================================
+;; UPDATE LOCAL NORMS
+;; ============================================================================
+to update-local-norms
+  ;; Fukuyama: norms emerge from repeated local interactions
+  let coop-proportion 0
+  let my-neighbors turtles-on neighbors
+  
+  if any? my-neighbors [
+    set coop-proportion (count my-neighbors with [strategy = "cooperate"]) / 
+                        (count my-neighbors)
+  ]
+  
+  ;; Local norm strengthens when cooperation is common and sustained
+  if in-cooperative-cluster? [
+    set local-norm-strength min list 100 (local-norm-strength + 0.5)
+  ]
+  
+  ;; Norms weaken in defection-dominated areas
+  if coop-proportion < 0.3 [
+    set local-norm-strength max list 0 (local-norm-strength - 0.3)
+  ]
+  
+  ;; During disruption, norms erode faster
+  if current-phase = "disruption" [
+    set local-norm-strength max list 0 (local-norm-strength - 0.5)
+  ]
+end
+
+;; ============================================================================
+;; STRATEGY UPDATE
+;; ============================================================================
+to update-strategy
+  let my-neighbors turtles-on neighbors
+  
+  if any? my-neighbors [
+    set cooperative-neighbors count my-neighbors with [strategy = "cooperate"]
+    
+    ;; 1. Imitate successful neighbors (social learning)
+    let best-neighbor max-one-of my-neighbors [score]
+    if best-neighbor != nobody and [score] of best-neighbor > score 
+    [
+      let exploration-rate (15 + (100 - trust-level) * 0.3) * (1.5 - trust-disposition)
+      if random-float 100 < exploration-rate [set strategy [strategy] of best-neighbor]
+    ]
+    
+    ;; 2. High trust + strong local norms → cooperation (Fukuyama: internalized norms guide behavior)
+    if strategy = "defect" and trust-level > 70 and local-norm-strength > 60 [
+      if random-float 100 < ((trust-level + local-norm-strength) / 3) [
+        set strategy "cooperate"
+      ]
+    ]
+    
+    let wellbeing-cutoff avg-wellbeing * 0.4
+    ;; 3. Desperation leads to EXPLORATION, not forced cooperation
+    if wellbeing < wellbeing-cutoff [
+      if random-float 100 < 30 [
+        ;; Try the OPPOSITE strategy as experiment
+        set strategy ifelse-value (strategy = "cooperate") ["defect"]["cooperate"]
+      ]
+    ]
+    
+    ;; 4. Positive cluster effects (Fukuyama: voluntary associations). Being in cooperative cluster makes cooperation more attractive
+    if in-cooperative-cluster? and cooperative-neighbors >= 4 [
+      if strategy = "defect" and random-float 100 < (local-norm-strength / 2) [set strategy "cooperate"]
+    ]
+    
+    ;; cooperation-bias creates gentle pull toward preferred strategy
+    if random-float 1.0 < abs cooperation-bias * 0.15 [
+      if cooperation-bias > 0 and strategy = "defect" and cooperative-neighbors >= 2  [set strategy "cooperate"]
+      if cooperation-bias < 0 and strategy = "cooperate" and cooperative-neighbors < 3 [set strategy "defect"]
+    ] 
+  ]
+  
+ 
+end
+
+;; ============================================================================
+;; TRUST UPDATE
+;; ============================================================================
+to update-trust
+  let trust-change 0
+  
+  ;; Trust grows from SUSTAINED cooperative experiences
+  if strategy = "cooperate" and cooperative-neighbors >= 2 [
+    ;; Scale by local norm strength (trust easier in normative environment)
+   set trust-change trust-change + (trust-growth-rate * (local-norm-strength / 100) * trust-disposition)
+
+  ]
+  
+  if cooperative-neighbors >= 5 [
+    set trust-change trust-change + trust-growth-rate * 0.3
+  ]
+  
+  ;; Trust erodes from defection or isolation
+  if strategy = "defect" or cooperative-neighbors < 1 [
+  set trust-change trust-change - (trust-decay-rate * (1.5 - trust-disposition))
+  ]
+  
+  ;; recovery happens naturally through cluster formation
+  ;; Fukuyama: trust regenerates through daily interactions, not policy
+  if current-phase = "reconstruction" [
+    ;; Only slightly faster recovery if in cooperative cluster (positive feedback from supportive environment)
+    if in-cooperative-cluster? and trust-change > 0 [
+      set trust-change trust-change * 1.2  ;; 20% boost
+    ]
+  ]
+  
+  ;; Apply bounds with scar effects
+  set trust-level max list 0 (min list max-trust-level (trust-level + trust-change))
+end
+
+;; ============================================================================
+;; WELLBEING UPDATE (BALANCED & INERTIAL)
+;; ============================================================================
+
+to update-wellbeing
+  ;; Wellbeing depends on: trust (35%), social connections (30%), 
+  ;; social order (20%), AND economic success (15%)
+  
+  ;; === 1. Trust component (35 points max) ===
+  let trust-component (trust-level / 100) * 35
+  
+  ;; === 2. Social connection (30 points max) ===
+  let social-component 0
+  if strategy = "cooperate" [
+    set social-component (cooperative-neighbors / 8) * 30
+  ]
+  
+  ;; === 3. Social order (20 points max) ===
+  let order-component ((local-norm-strength / 100) * 10) + ((cooperation-rate / 100) * 10)
+  
+  ;; === 4. Economic success (15 points max)
+  let economic-component 0
+  let avg-score mean [score] of turtles
+  if avg-score > 0 [
+    ;; What matters is doing better/worse than average, not absolute score
+    let relative-performance (score / avg-score)
+    set economic-component min list 15 (relative-performance * 7.5)
+  ]
+  
+  ;; === PENALTIES ===
+  let penalty 0
+  if trust-level < 25 [
+    set penalty penalty + (25 - trust-level) * 0.4
+  ]
+  if strategy = "cooperate" and cooperative-neighbors < 2 [
+    set penalty penalty + 8
+  ]
+  if current-phase = "disruption" [
+    set penalty penalty + 5
+  ]
+  
+  ;; === TARGET WELLBEING ===
+  let target-wellbeing max list 0 min list 100 (trust-component + social-component + order-component + economic-component - penalty)
+  
+  ;; === VERY INERTIAL: 0.5% per tick ===
+  set wellbeing max list 0 (min list max-wellbeing-level (wellbeing * 0.995 + target-wellbeing * 0.005))
+  
+  ;; === SCORE DECAY ===
+  if ticks mod 20 = 0 [
+    ifelse current-phase = "disruption"
+      [set score score * 0.5]
+      [set score score * 0.9]
+  ]
+end
+;; ============================================================================
+;; DISRUPTION MECHANICS
+;; ============================================================================
+to trigger-disruption
+  if current-phase = "stable" [
+    set current-phase "disruption"
+    set ticks-in-phase 0
+    
+    ask n-of (count turtles * disruption-intensity / 100) turtles [
+      set strategy "defect"
+      set times-disrupted times-disrupted + 1
+      set trust-level max list 0 trust-level - 30
+      set max-trust-level max-trust-level * (0.85 ^ times-disrupted)
+      set max-wellbeing-level max-wellbeing-level * (0.90 ^ times-disrupted)
+    ]
+  ]
+end
+
+to apply-disruption-pressure
+  ask turtles [
+    if random-float 100 < disruption-intensity [
+      set trust-level max list 0 trust-level - 1.5
+      set local-norm-strength max list 0 local-norm-strength - 0.5
+    ]
+    
+    let trust-cutoff avg-trust * 0.6
+    if strategy = "cooperate" and trust-level < trust-cutoff and 
+       random-float 100 < (disruption-intensity / 3) [
+      set strategy "defect"
+    ]
+  ]
+end
+
+to play-game
+  let my-neighbors turtles-on neighbors
+  
+  if any? my-neighbors [
+    let similar-neighbors my-neighbors with [abs (trust-level - [trust-level] of myself) < 30]
+    
+    let partner nobody
+    ifelse any? similar-neighbors
+      [set partner one-of similar-neighbors]
+      [set partner one-of my-neighbors]
+    
+    let my-payoff 0
+    
+    if strategy = "cooperate" and [strategy] of partner = "cooperate" [
+      set my-payoff cooperation-payoff
+      set times-cooperated times-cooperated + 1
+    ]
+    if strategy = "cooperate" and [strategy] of partner = "defect" [
+      set my-payoff sucker-payoff
+      set times-cooperated times-cooperated + 1
+    ]
+    if strategy = "defect" and [strategy] of partner = "cooperate" [
+      set my-payoff temptation-payoff
+      set times-defected times-defected + 1
+    ]
+    if strategy = "defect" and [strategy] of partner = "defect" [
+      set my-payoff defection-payoff
+      set times-defected times-defected + 1
+    ]
+    
+    if current-phase = "disruption" and strategy = "defect" [
+      set my-payoff my-payoff * (1 + disruption-intensity / 100)
+    ]
+    
+    set score score + my-payoff
+  ]
+end
+;; ============================================================================
+;; METRICS & VISUALIZATION
+;; ============================================================================
+
+to calculate-metrics
+  ifelse any? turtles [
+    set cooperation-rate (count turtles with [strategy = "cooperate"] / count turtles) * 100
+    set avg-wellbeing mean [wellbeing] of turtles
+    set avg-trust mean [trust-level] of turtles
+  ] [
+    set cooperation-rate 0
+    set avg-wellbeing 0
+    set avg-trust 0
+  ]
+end
+
+to update-appearance
+  ifelse strategy = "cooperate" 
+    [set color scale-color blue trust-level 120 0]
+    [set color scale-color red (100 - trust-level) 120 0]
+  set size 0.5 + (wellbeing / 100)
+end]]></code>
+  <widgets>
+    <view x="370" wrappingAllowedX="true" y="60" frameRate="30.0" minPycor="-10" height="353" showTickCounter="true" patchSize="28.333333333333332" fontSize="10" wrappingAllowedY="true" width="353" tickCounterLabel="ticks" maxPycor="10" updateMode="1" maxPxcor="10" minPxcor="-10"></view>
+    <button x="30" y="12" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="77" display="setup">setup</button>
+    <button x="117" y="12" height="40" disableUntilTicks="true" forever="true" kind="Observer" width="78" display="go">go</button>
+    <slider x="27" step="0.1" y="305" max="5" width="187" display="trust-decay-rate" height="50" min="0" direction="Horizontal" default="2.0" variable="trust-decay-rate"></slider>
+    <slider x="29" step="0.1" y="250" max="5" width="184" display="trust-growth-rate" height="50" min="0" direction="Horizontal" default="0.5" variable="trust-growth-rate"></slider>
+    <monitor x="24" precision="1" y="182" height="60" fontSize="11" width="87" display="Tempt Payoff">temptation-payoff</monitor>
+    <monitor x="25" precision="1" y="120" height="60" fontSize="11" width="84" display="Coop Payoff">cooperation-payoff</monitor>
+    <monitor x="122" precision="1" y="182" height="60" fontSize="11" width="90" display="Defect Payoff">defection-payoff</monitor>
+    <monitor x="122" precision="1" y="120" height="60" fontSize="11" width="90" display="Sucker Payoff">sucker-payoff</monitor>
+    <button x="250" y="10" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="78" display="Disrupt!">trigger-disruption</button>
+    <slider x="26" step="1" y="64" max="100" width="187" display="initial-cooperation-rate" height="50" min="0" direction="Horizontal" default="50.0" variable="initial-cooperation-rate"></slider>
+    <slider x="25" step="1" y="360" max="100" width="188" display="disruption-intensity" height="50" min="0" direction="Horizontal" default="50.0" variable="disruption-intensity"></slider>
+    <note x="215" y="310" backgroundDark="0" fontSize="12" width="145" markdown="true" height="40" textColorDark="-1" textColorLight="-11053225" backgroundLight="0">How fast trust decreases from bad experiences</note>
+    <note x="215" y="255" backgroundDark="0" fontSize="12" width="145" markdown="true" height="43" textColorDark="-1" textColorLight="-12895429" backgroundLight="0">How fast trust increases from good experience</note>
+    <note x="215" y="360" backgroundDark="0" fontSize="12" width="145" markdown="true" height="55" textColorDark="-1" textColorLight="-11053225" backgroundLight="0">Higher - more trust erosion, more agents switch to defection</note>
+    <plot x="745" autoPlotX="true" yMax="10.0" autoPlotY="true" y="190" xMin="0.0" height="225" legend="true" xMax="10.0" yMin="0.0" width="308" display="Society">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="Cooperation" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot cooperation-rate</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Wellbeing" color="-10899396" legend="true">
+        <setup></setup>
+        <update>plot avg-wellbeing</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Trust" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot avg-trust</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Norms" color="-11221820" legend="true">
+        <setup></setup>
+        <update>plot norm-strength</update>
+      </pen>
+    </plot>
+    <monitor x="743" precision="1" y="127" height="60" fontSize="11" width="100" display="Coop Rate">cooperation-rate</monitor>
+    <monitor x="849" precision="1" y="62" height="60" fontSize="11" width="100" display="Avg Wellbeing">avg-wellbeing</monitor>
+    <monitor x="953" precision="1" y="63" height="60" fontSize="11" width="100" display="Avg Trust">avg-trust</monitor>
+    <monitor x="848" precision="1" y="127" height="60" fontSize="11" width="100" display="Norm Strength">norm-strength</monitor>
+    <monitor x="743" precision="17" y="62" height="60" fontSize="11" width="100" display="Phase">current-phase</monitor>
+    <note x="370" y="415" backgroundDark="0" fontSize="12" width="355" markdown="true" height="50" textColorDark="-1" textColorLight="-11053225" backgroundLight="0">**Blue** - cooperating (the lighter, the higher the trust)
+**Red** - defecting (the lighter, the lower the trust)
+**Size** - wellbeing (the bigger the better)</note>
+  </widgets>
+  <info><![CDATA[## WHAT IS IT?
+
+This is an evolutionary biology model.  In it, agents (cows) compete for natural resources (grass).  Cows that are more successful in getting grass reproduce more often, and will thus be more evolutionarily successful.  This model includes two kinds of cows, greedy and cooperative.  It shows how these two different strategies do when competing against each other within a population that evolves over time.
+
+This model (and Altruism and Divide the Cake) are part of the EACH unit ("Evolution of Altruistic and Cooperative Habits: Learning About Complexity in Evolution").  See http://ccl.northwestern.edu/rp/each/index.shtml for more information on the EACH unit. The EACH unit is embedded within the BEAGLE (Biological Experiments in Adaptation, Genetics, Learning and Evolution) evolution curriculum. See http://ccl.northwestern.edu/rp/beagle/index.shtml.
+
+## HOW IT WORKS
+
+Every turn, each cow looks at the patch that it is currently on, and eats a unit of grass.  The greedy cows eat the grass regardless of the length of the grass on the current patch.  The cooperative cows won't eat the grass below a certain height.  This behavior is significant because below a certain height (called the "growth threshold"), the grass grows at a far slower rate than above it.  Thus, the cooperative agents leave more food for the overall population at a cost to their individual well-being, while the greedy agents eat the grass down to the nub, regardless of the effect on the overall population.
+
+## HOW TO USE IT
+
+GO: Starts and stops the model.
+
+SETUP: Resets the simulation according to the parameters set by the sliders.
+
+INITIAL-COWS: Sets the number of initial cows.
+
+COOPERATIVE-PROBABILITY: Sets the chance an initial cow will be of the cooperative breed
+
+STRIDE-LENGTH: This value determines the movement of the cows. Each cow will move forward a distance of STRIDE-LENGTH  each turn.  As the value is increased, the cows will move to other patches more frequently.
+
+GRASS-ENERGY: Each time a cow can eat some grass from the patch that it currently occupies, it increases its energy by the value of this slider.
+
+METABOLISM: Every time step, each cow loses the amount of energy set by this slider.  If the cows energy dips below 0, it dies.  Every cow starts with a default energy of 50, which means it can go 50 / METABOLISM turns without eating.
+
+REPRODUCTION-THRESHOLD: If a cow's energy reaches the value of this slider, it reproduces.  This value represents the food-gathering success that a cow would have to have in order to be able to reproduce.
+
+REPRODUCTION-COST: Each time a cow reproduces, it loses the amount of energy set by this slider.  This value represents the energy cost of reproduction.
+
+LOW-GROWTH-CHANCE: This value is the percentage chance that the grass below the growth threshold will grow back.  The higher this value, the less the discrepancy between the behaviors of the cooperative and greedy cows.
+
+HIGH-GROWTH-CHANCE: This value is the percentage chance that the grass above the growth threshold will grow back.  The lower this value, the less the discrepancy between the behaviors of the cooperative and greedy cows.
+
+MAX-GRASS-HEIGHT:  This value sets the highest length to which the grass can grow.
+
+LOW-HIGH-THRESHOLD:  This value sets the grass growth threshold.  At, or above this value, the grass grows back with HIGH-GROWTH-CHANCE.  Below this value, the grass grows back with LOW-GROWTH-CHANCE.
+
+## THINGS TO NOTICE
+
+Run the model with the default settings.  Watch the different growth curves on the population plot.  Which population expands first?  Which population wins in the end?
+
+## THINGS TO TRY
+
+Slowly decrease the STRIDE-LENGTH slider. What happens to the populations?
+
+At what value of STRIDE-LENGTH do the populations' growth rates change dramatically?  What does this indicate about the evolutionary advantages of cooperating versus being greedy?  What are the important environmental factors?
+
+Change the METABOLISM and the GRASS-ENERGY values.  How do these values affect the model?
+
+Change the LOW-GROWTH-CHANCE and the HIGH-GROWTH-CHANCE values.  How do these values affect the model?
+
+How does the LOW-HIGH-THRESHOLD value affect the growth of the populations?
+
+Can you find settings that maximize the advantage of the cooperative cows?
+
+## EXTENDING THE MODEL
+
+This model explores only one type of cooperative behavior, namely eating the grass above the growth threshold (the LOW-HIGH-THRESHOLD value).  What other cooperative, or altruistic, behaviors could be modeled that hurt individual fitness, while helping the group overall?  What environmental conditions other than grass length could be used to affect the health of a population?
+
+This model relies primarily upon population "viscosity" (the STRIDE-LENGTH slider) to alter the behavior of the cows to allow for the success of the cooperative agents.  What other variables could have such a drastic effect on the evolutionary success of populations?
+
+Also, consider that in this model the behaviors are fixed.  What would happen if the agents learned, or changed their behavior based on food availability?
+
+## NETLOGO FEATURES
+
+Breeds are used to represent the two different kinds of agents.  The `turtles` primitive is used to refer to both breeds together.
+
+## RELATED MODELS
+
+* Altruism
+* Divide the Cake
+
+## CREDITS AND REFERENCES
+
+This model, the Altruism model and the Divide the Cake model are part of the curriculum unit "Evolution of Altruistic and Cooperative Habits: Learning About Complexity in Evolution".  See http://ccl.northwestern.edu/rp/each/index.shtml for more information. The EACH unit is embedded within the BEAGLE (Biological Experiments in Adaptation, Genetics, Learning and Evolution) evolution curriculum. See http://ccl.northwestern.edu/rp/beagle/index.shtml.
+
+Thanks to Damon Centola, Eamon McKenzie, Josh Mitteldorf, and Scott Styles.
+
+## HOW TO CITE
+
+If you mention this model or the NetLogo software in a publication, we ask that you include the citations below.
+
+For the model itself:
+
+* Wilensky, U. (1997).  NetLogo Cooperation model.  http://ccl.northwestern.edu/netlogo/models/Cooperation.  Center for Connected Learning and Computer-Based Modeling, Northwestern University, Evanston, IL.
+
+Please cite the NetLogo software as:
+
+* Wilensky, U. (1999). NetLogo. http://ccl.northwestern.edu/netlogo/. Center for Connected Learning and Computer-Based Modeling, Northwestern University, Evanston, IL.
+
+## COPYRIGHT AND LICENSE
+
+Copyright 1997 Uri Wilensky.
+
+![CC BY-NC-SA 3.0](http://ccl.northwestern.edu/images/creativecommons/byncsa.png)
+
+This model is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 3.0 License.  To view a copy of this license, visit https://creativecommons.org/licenses/by-nc-sa/3.0/ or send a letter to Creative Commons, 559 Nathan Abbott Way, Stanford, California 94305, USA.
+
+NetLogo itself is free software for non-commercial use under the terms of the GNU General Public License ([see full license information here](https://ccl.northwestern.edu/netlogo/docs/copyright.html)).
+
+To inquire about commercial licenses for either NetLogo or specific models from the models library, please contact netlogo-commercial-admin@ccl.northwestern.edu.
+
+This model was created as part of the project: CONNECTED MATHEMATICS: MAKING SENSE OF COMPLEX PHENOMENA THROUGH BUILDING OBJECT-BASED PARALLEL MODELS (OBPML).  The project gratefully acknowledges the support of the National Science Foundation (Applications of Advanced Technologies Program) -- grant numbers RED #9552950 and REC #9632612.
+
+This model was converted to NetLogo as part of the projects: PARTICIPATORY SIMULATIONS: NETWORK-BASED DESIGN FOR SYSTEMS LEARNING IN CLASSROOMS and/or INTEGRATED SIMULATION AND MODELING ENVIRONMENT. The project gratefully acknowledges the support of the National Science Foundation (REPP & ROLE programs) -- grant numbers REC #9814682 and REC-0126227. Converted from StarLogoT to NetLogo, 2001.
+
+<!-- 1997 2001 -->]]></info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+</model>
